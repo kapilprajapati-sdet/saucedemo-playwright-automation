@@ -28,7 +28,7 @@ on:
         type: boolean
         default: true
       include_known_defects:
-        description: "Include the 7 known defects (one warning email each)"
+        description: "Include the 7 known defects (shown as warnings)"
         type: boolean
         default: true
       strict_known_defects:
@@ -449,7 +449,7 @@ jobs:
     name: "📨 Send emails"
     # Also when tests failed: that is when the emails matter most
     if: ${{ !cancelled() && needs.test.result != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.send_report) }}
-    needs: [test, dashboard]
+    needs: [prepare, test, dashboard]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # An email problem marks this job red, but not the test run
@@ -457,6 +457,7 @@ jobs:
     outputs:
       email_status: ${{ steps.send_email.outputs.status || steps.config.outputs.status || 'failed' }}
     env:
+      TOTAL_SHARDS: ${{ needs.prepare.outputs.total }} # for the shard logs in the detailed report
       DAILY_REPORT_EMAILS: ${{ secrets.DAILY_REPORT_EMAILS }}
       FAILURE_ALERT_EMAILS: ${{ secrets.FAILURE_ALERT_EMAILS }}
       SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
@@ -554,7 +555,7 @@ jobs:
 
           count() { grep -c -- "$1" "$log" || true; }
           daily=$(count "Daily summary sent")
-          alerts=$(count "TC alert sent")
+          detailed=$(count "Detailed report sent")
           accepted=$(count "Mail accepted:")
           failed=$(count "SMTP send failed")
 
@@ -571,7 +572,7 @@ jobs:
             echo "| Email | Result |"
             echo "|---|---|"
             echo "| Daily summary | $( (( daily )) && echo '✅ sent' || echo '— not sent' ) |"
-            echo "| Failed / warning test cases | ${alerts} sent |"
+            echo "| Detailed report | $( (( detailed )) && echo "✅ sent (${detailed} email(s))" || echo '— not sent' ) |"
             echo "| Not delivered | ${failed} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
