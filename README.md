@@ -951,7 +951,7 @@ Copy `.env.example` to `.env` and change what you need.
 
 ```mermaid
 flowchart LR
-  A[Run workflow]:::act --> B[Optional:<br/>delete old runs]
+  A[Run workflow]:::act --> B[Delete all<br/>old runs]:::act
   B --> C[Check that all<br/>118 tests are found]:::act
   C --> S1[Shard 1]:::act & S2[Shard 2]:::act & S3[Shard 3]:::act & S4[Shard 4]:::act
   S1 & S2 & S3 & S4 --> M[Merge reports,<br/>build summary]:::act
@@ -974,7 +974,6 @@ flowchart LR
 | `strict_known_defects` | off | Known defects fail the run |
 | `headless` | on | Run without a visible browser |
 | `debug_mode` | off | Detailed Playwright logs |
-| `delete_old_runs` | off | ⚠️ Deletes **all** earlier completed runs of this workflow |
 
 ### Email setup on GitHub
 
@@ -989,7 +988,10 @@ Repository → **Settings** → **Secrets and variables** → **Actions** → **
 | `SMTP_HOST` `SMTP_PORT` `SMTP_SECURE` `SMTP_FROM` | Only if you do not use Gmail | |
 
 > [!NOTE]
-> The workflow starts only by hand. For a daily run, remove the `#` in front of the `schedule` lines at the top of the file. Reports are kept for 7 days.
+> The workflow starts only by hand. For a daily run, remove the `#` in front of the `schedule` lines at the top of the file. 
+
+> [!WARNING]
+> Every run first deletes **all** earlier completed runs of this workflow, with their logs and reports. Download a report you want to keep before you start a new run. The emails are not affected.
 
 ## 13. Add a new test
 
