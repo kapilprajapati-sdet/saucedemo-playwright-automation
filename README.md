@@ -943,21 +943,33 @@ flowchart LR
   classDef warn fill:#fef08a,stroke:#ca8a04,color:#713f12
 ```
 
-**Start it:** GitHub → **Actions** → *Playwright Tests - SauceDemo* → **Run workflow**
+**Start it:** GitHub → **Actions** → *🎭 Playwright Tests - SauceDemo* → **Run workflow**
 
 | Option | Default | Use |
 | --- | :-: | --- |
-| `test_grep` | empty | Run only matching tests, for example `@smoke` |
-| `headless` | on | Run without a visible browser |
+| `suite` | All tests | Choose a group, for example `@smoke` or `@cart` |
+| `test_grep` | empty | Or one test ID, for example `SD-TC-007-02` |
 | `send_report` | on | Send the emails |
+| `include_known_defects` | on | Off: leaves out the 7 known defects and their warning emails |
 | `strict_known_defects` | off | Known defects fail the run |
-| `delete_old_runs` | off | ⚠️ Deletes **all** earlier completed runs of this workflow |
+| `headless` | on | Run without a visible browser |
 | `debug_mode` | off | Detailed Playwright logs |
+| `delete_old_runs` | off | ⚠️ Deletes **all** earlier completed runs of this workflow |
 
-**Secrets for the emails:** `SMTP_HOST` `SMTP_PORT` `SMTP_USER` `SMTP_PASS` `DAILY_REPORT_EMAILS` `FAILURE_ALERT_EMAILS`, and optionally `SMTP_SECURE` `SMTP_FROM`
+### Email setup on GitHub
+
+Repository → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**
+
+| Secret | Value | Needed |
+| --- | --- | :-: |
+| `SMTP_USER` | Gmail address that sends the emails | ✅ |
+| `SMTP_PASS` | Gmail App Password (16 letters) | ✅ |
+| `DAILY_REPORT_EMAILS` | Who gets the daily summary | ✅ |
+| `FAILURE_ALERT_EMAILS` | Who gets the failed / warning test cases | ✅ |
+| `SMTP_HOST` `SMTP_PORT` `SMTP_SECURE` `SMTP_FROM` | Only if you do not use Gmail | |
 
 > [!NOTE]
-> The workflow starts only by hand. To run it on a schedule, on push or on pull requests, uncomment those lines at the top of the file. Reports are kept for 7 days.
+> The workflow starts only by hand. For a daily run, remove the `#` in front of the `schedule` lines at the top of the file. Reports are kept for 7 days.
 
 ## 13. Add a new test
 
@@ -1004,7 +1016,8 @@ test("SD-TC-007-09 | Two products can be added @p1", async ({ startSession, inve
 | `Cannot find module` or `Cannot find package` | Run `npm ci` |
 | Test window is cut off | Check that `playwright.config.js` contains `--start-maximized` |
 | Many tests fail at once | Open the site by hand first. It may be down or changed |
-| Emails do not arrive | Check `ENABLE_EMAIL_REPORTER=true`, the App Password and the recipients. Try `EMAIL_DRY_RUN=true` |
+| Emails do not arrive (local) | Check `ENABLE_EMAIL_REPORTER=true`, the App Password and the recipients. Try `EMAIL_DRY_RUN=true` |
+| Emails do not arrive (GitHub) | Open the job **📨 Send emails**: it says which secret is missing or wrong |
 | Everything is slow | Use `npm run test:fast`, or lower the popup times in [Settings](#11-settings) |
 
 **Look at a failure:** run `npm run test:report`, click the failed test and open its **trace**. It shows every action with the page before and after it.
