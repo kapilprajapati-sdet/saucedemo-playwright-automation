@@ -1,56 +1,76 @@
 name: 🎭 Playwright Tests - SauceDemo
-
-permissions:
-  actions: write
-  contents: read
+run-name: "🎭 ${{ github.event_name == 'workflow_dispatch' && (inputs.test_grep || inputs.suite) || 'All tests' }} · #${{ github.run_number }}"
 
 on:
-  # push:
-  #   branches: [main]
-  # pull_request:
-  #   branches: [main]
-  #schedule:
-   # - cron: "30 7 * * *"
   workflow_dispatch:
     inputs:
+      suite:
+        description: "Which tests to run"
+        type: choice
+        default: "All tests"
+        options:
+          - "All tests"
+          - "@smoke"
+          - "@p0"
+          - "@p1"
+          - "@login"
+          - "@inventory"
+          - "@cart"
+          - "@checkout"
+          - "@users"
+          - "@known-defect"
       test_grep:
-        description: "Optional test filter / regex. Leave blank to run the complete suite."
-        required: false
-        default: ""
+        description: "Or a test ID / text, e.g. SD-TC-007-02 (replaces the choice above)"
         type: string
-      headless:
-        description: "Run Chromium headless"
-        required: false
-        default: true
-        type: boolean
+        default: ""
       send_report:
-        description: "Send DAILY_REPORT_EMAILS and FAILURE_ALERT_EMAILS"
-        required: false
+        description: "Send the emails"
+        type: boolean
         default: true
+      include_known_defects:
+        description: "Include the 7 known defects (one warning email each)"
         type: boolean
+        default: true
       strict_known_defects:
-        description: "Fail (instead of warn) on known product defects"
-        required: false
-        default: false
+        description: "Known defects fail the run instead of a warning"
         type: boolean
-      delete_old_runs:
-        description: "Delete ALL previous completed runs of this workflow first"
-        required: false
         default: false
+      headless:
+        description: "Run without a visible browser"
         type: boolean
+        default: true
       debug_mode:
-        description: "Enable Playwright debug logging"
-        required: false
-        default: false
+        description: "Detailed Playwright logs"
         type: boolean
+        default: false
+      delete_old_runs:
+        description: "⚠️ Delete ALL earlier completed runs of this workflow"
+        type: boolean
+        default: false
+
+  # Automatic runs: remove the "# " in front of the lines you want.
+  # schedule:
+  #   - cron: "30 3 * * *" # every day at 03:30 UTC = 09:00 India
+  # push:
+  #   branches: [main]
+
+permissions:
+  contents: read
+
+# Only one run at a time per branch; a second one waits.
+concurrency:
+  group: playwright-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   NODE_VERSION: "22"
   PLAYWRIGHT_PROJECT: "chromium"
-  TOTAL_SHARDS: "4"
-  DEFAULT_WORKERS: "1"
+  MAX_SHARDS: "4"
   MIN_EXPECTED_TESTS: "118"
   BASE_URL: "https://www.saucedemo.com"
+  # The same filter is used to count the tests and to run them
+  TEST_GREP: ${{ inputs.test_grep || (inputs.suite != 'All tests' && inputs.suite) || '' }}
+  TEST_GREP_INVERT: ${{ github.event_name == 'workflow_dispatch' && !inputs.include_known_defects && '@known-defect' || '' }}
 
 jobs:
 
@@ -58,6 +78,9 @@ jobs:
     name: "🧹 Delete old completed workflow runs"
     if: ${{ inputs.delete_old_runs }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write # needed only here, to delete runs
     continue-on-error: true
 
     steps:
@@ -162,11 +185,15 @@ jobs:
             core.info(`Cleanup done: deleted=${deleted} failed=${failed}`);
 
   prepare:
-    name: "📦 Validate test discovery"
+    name: "📦 Find the tests"
     # Also runs when the optional clean-up job is skipped
     if: ${{ !cancelled() }}
     needs: [cleanup-previous]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      total: ${{ steps.plan.outputs.total }}
 
     steps:
       - name: "📥 Checkout repository"
@@ -181,46 +208,51 @@ jobs:
       - name: "📦 Install dependencies"
         run: npm ci
 
-      - name: "🧪 Validate COMPLETE Playwright test discovery"
+      - name: "🧪 Count the tests and plan the shards"
+        id: plan
         shell: bash
         run: |
           set -euo pipefail
 
-          npx playwright test \
-            --list \
-            --project="${PLAYWRIGHT_PROJECT}" \
-            | tee "$RUNNER_TEMP/test-list.txt"
+          count_tests() {
+            npx playwright test --list --project="${PLAYWRIGHT_PROJECT}" "$@" > "$RUNNER_TEMP/list.txt" 2>&1 || true
+            sed -n 's/^Total: \([0-9][0-9]*\) tests\{0,1\} in.*/\1/p' "$RUNNER_TEMP/list.txt" | tail -n 1
+          }
 
-          discovered=$(
-            sed -n \
-              's/^Total: \([0-9][0-9]*\) tests.*/\1/p' \
-              "$RUNNER_TEMP/test-list.txt" \
-            | tail -n 1
-          )
-
-          if [[ ! "$discovered" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not determine Playwright test count."
+          all=$(count_tests)
+          if [[ -z "$all" ]] || (( all < MIN_EXPECTED_TESTS )); then
+            cat "$RUNNER_TEMP/list.txt"
+            echo "::error title=Tests are missing::Expected at least ${MIN_EXPECTED_TESTS} tests, found ${all:-0}. See the log of this step."
             exit 1
           fi
 
-          if (( discovered < MIN_EXPECTED_TESTS )); then
-            echo "::error::Expected at least ${MIN_EXPECTED_TESTS} tests, found ${discovered}."
+          filter=()
+          [[ -n "$TEST_GREP" ]] && filter+=(--grep "$TEST_GREP")
+          [[ -n "$TEST_GREP_INVERT" ]] && filter+=(--grep-invert "$TEST_GREP_INVERT")
+          selected=$(count_tests "${filter[@]}")
+          if [[ -z "$selected" ]] || (( selected == 0 )); then
+            echo "::error title=No tests selected::No test matches '${TEST_GREP}'."
             exit 1
           fi
+
+          # Never more shards than tests: an empty shard would fail.
+          total=$(( selected < MAX_SHARDS ? selected : MAX_SHARDS ))
+          echo "total=${total}" >> "$GITHUB_OUTPUT"
+          echo "shards=[$(seq -s, 1 "$total")]" >> "$GITHUB_OUTPUT"
 
           {
-            echo "## ✅ Complete Playwright suite discovered"
+            echo "## 🧪 Tests in this run"
             echo
             echo "| Metric | Value |"
             echo "|---|---:|"
-            echo "| Total discovered tests | **${discovered}** |"
-            echo "| Playwright project | \`${PLAYWRIGHT_PROJECT}\` |"
-            echo "| Shards | **${TOTAL_SHARDS}** |"
-            echo "| Workers / shard | **${DEFAULT_WORKERS}** |"
+            echo "| Tests in the project | ${all} |"
+            echo "| Selected for this run | **${selected}** |"
+            echo "| Filter | ${TEST_GREP:-none} |"
+            echo "| Shards | ${total} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   test:
-    name: "🧪 Shard ${{ matrix.shard }}/4 · Chromium"
+    name: "🧪 Shard ${{ matrix.shard }}/${{ needs.prepare.outputs.total }} · Chromium"
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     needs: [prepare]
     runs-on: ubuntu-24.04
@@ -230,7 +262,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.prepare.outputs.shards || '[1]') }}
+    env:
+      TOTAL_SHARDS: ${{ needs.prepare.outputs.total }}
 
     steps:
       - name: "📥 Checkout repository"
@@ -248,14 +282,13 @@ jobs:
       - name: "🎭 Install Playwright Chromium"
         run: npx playwright install --with-deps chromium
 
-      - name: "🚀 Run Playwright — shard ${{ matrix.shard }}/4"
+      - name: "🚀 Run Playwright — shard ${{ matrix.shard }}/${{ needs.prepare.outputs.total }}"
         timeout-minutes: 20
         env:
           CI: "true"
           SHARD: ${{ matrix.shard }}
           HEADLESS: ${{ (github.event_name != 'workflow_dispatch' || inputs.headless) && 'true' || 'false' }}
           STRICT_KNOWN_DEFECTS: ${{ inputs.strict_known_defects && 'true' || 'false' }}
-          TEST_GREP: ${{ inputs.test_grep || '' }}
           ENABLE_EMAIL_REPORTER: "false"
           VISUAL_STEP_DELAY_MS: "0"
           # Pauses for the VALIDATING / PASS / FAIL popups (helper.js defaults: 250 / 800 / 1500)
@@ -263,7 +296,7 @@ jobs:
           VALIDATION_RESULT_DURATION: "150"
           VALIDATION_TEST_RESULT_DURATION: "500"
           PW_WORKERS: "1"
-          DEBUG: ${{ github.event_name == 'workflow_dispatch' && inputs.debug_mode && 'pw:api,pw:browser' || '' }}
+          DEBUG: ${{ inputs.debug_mode && 'pw:api,pw:browser' || '' }}
         shell: bash
         run: |
           set -o pipefail
@@ -271,10 +304,8 @@ jobs:
           printf '[]\n' > "diagnostics/shard-$(printf '%02d' "${{ matrix.shard }}").json"
 
           grep_args=()
-
-          if [[ -n "$TEST_GREP" ]]; then
-            grep_args+=(--grep "$TEST_GREP")
-          fi
+          [[ -n "$TEST_GREP" ]] && grep_args+=(--grep "$TEST_GREP")
+          [[ -n "$TEST_GREP_INVERT" ]] && grep_args+=(--grep-invert "$TEST_GREP_INVERT")
 
           set +e
 
@@ -297,8 +328,6 @@ jobs:
         if: always()
         env:
           SHARD: ${{ matrix.shard }}
-          TOTAL_SHARDS: ${{ env.TOTAL_SHARDS }}
-          PLAYWRIGHT_PROJECT: ${{ env.PLAYWRIGHT_PROJECT }}
           PW_WORKERS: "1"
         shell: bash
         run: node reporter/shard-metrics.cjs
@@ -343,9 +372,10 @@ jobs:
 
   dashboard:
     name: "📈 Consolidated shard matrix + report"
-    if: ${{ always() && !cancelled() }}
-    needs: [test]
+    if: ${{ !cancelled() && needs.test.result != 'skipped' }}
+    needs: [prepare, test]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
     steps:
       - name: "📥 Checkout repository"
@@ -370,7 +400,7 @@ jobs:
       - name: "📈 Build complete shard matrix"
         env:
           TEST_RESULT: ${{ needs.test.result }}
-          TOTAL_SHARDS: ${{ env.TOTAL_SHARDS }}
+          TOTAL_SHARDS: ${{ needs.prepare.outputs.total }}
         shell: bash
         run: node reporter/matrix-summary.cjs
 
@@ -416,260 +446,157 @@ jobs:
           retention-days: 7
 
   email-report:
-    name: "📨 Send QA email reports"
-    if: ${{ always() && !cancelled() && (needs.test.result == 'success' || needs.test.result == 'failure') }}
+    name: "📨 Send emails"
+    # Also when tests failed: that is when the emails matter most
+    if: ${{ !cancelled() && needs.test.result != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.send_report) }}
     needs: [test, dashboard]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # An email problem marks this job red, but not the test run
     continue-on-error: true
     outputs:
-      email_status: ${{ steps.send_email.outputs.status || steps.no_reports.outputs.status || steps.disabled.outputs.status || 'not-run' }}
+      email_status: ${{ steps.send_email.outputs.status || steps.config.outputs.status || 'failed' }}
+    env:
+      DAILY_REPORT_EMAILS: ${{ secrets.DAILY_REPORT_EMAILS }}
+      FAILURE_ALERT_EMAILS: ${{ secrets.FAILURE_ALERT_EMAILS }}
+      SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT || '587' }}
+      SMTP_SECURE: ${{ secrets.SMTP_SECURE || 'false' }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      SMTP_FROM: ${{ secrets.SMTP_FROM || secrets.SMTP_USER }}
 
     steps:
-      - name: "📧 Decide whether email should be sent"
-        id: decision
-        env:
-          SHOULD_SEND: ${{ github.event_name != 'workflow_dispatch' || inputs.send_report == true }}
+      - name: "🔐 Check the email secrets"
+        id: config
         shell: bash
         run: |
-          echo "send=${SHOULD_SEND}" >> "$GITHUB_OUTPUT"
-          if [[ "$SHOULD_SEND" == "true" ]]; then
-            echo "Email report sending is enabled."
-          else
-            echo "Email report sending was disabled by manual input."
-          fi
-
-      - name: "🔐 Check email configuration"
-        if: steps.decision.outputs.send == 'true'
-        env:
-          DAILY_REPORT_EMAILS: ${{ secrets.DAILY_REPORT_EMAILS }}
-          FAILURE_ALERT_EMAILS: ${{ secrets.FAILURE_ALERT_EMAILS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_SECURE: ${{ secrets.SMTP_SECURE }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          SMTP_FROM: ${{ secrets.SMTP_FROM }}
-        shell: bash
-        run: |
-          has_value() {
-            [[ -n "${!1:-}" ]] && echo "✅ configured" || echo "❌ missing"
-          }
-
-          echo "DAILY_REPORT_EMAILS:  $(has_value DAILY_REPORT_EMAILS)"
-          echo "FAILURE_ALERT_EMAILS: $(has_value FAILURE_ALERT_EMAILS)"
-          echo "SMTP_HOST:            $(has_value SMTP_HOST)"
-          echo "SMTP_PORT:            $(has_value SMTP_PORT)"
-          echo "SMTP_USER:            $(has_value SMTP_USER)"
-          echo "SMTP_PASS:            $(has_value SMTP_PASS)"
-          echo "SMTP_SECURE:          $(has_value SMTP_SECURE) (optional; defaults to false)"
-          echo "SMTP_FROM:            $(has_value SMTP_FROM) (optional; defaults to SMTP_USER)"
-
+          missing=()
           {
-            echo "## 🔐 Email configuration"
+            echo "## 🔐 Email secrets"
             echo
-            echo "| Setting | Status |"
+            echo "| Secret | Status |"
             echo "|---|---|"
-            echo "| DAILY_REPORT_EMAILS | $(has_value DAILY_REPORT_EMAILS) |"
-            echo "| FAILURE_ALERT_EMAILS | $(has_value FAILURE_ALERT_EMAILS) |"
-            echo "| SMTP_HOST | $(has_value SMTP_HOST) |"
-            echo "| SMTP_PORT | $(has_value SMTP_PORT) |"
-            echo "| SMTP_USER | $(has_value SMTP_USER) |"
-            echo "| SMTP_PASS | $(has_value SMTP_PASS) |"
-            echo "| SMTP_SECURE | $(has_value SMTP_SECURE) — optional |"
-            echo "| SMTP_FROM | $(has_value SMTP_FROM) — optional |"
-            echo
-            echo "> Secret values are not printed."
+            for name in SMTP_USER SMTP_PASS DAILY_REPORT_EMAILS FAILURE_ALERT_EMAILS; do
+              if [[ -n "${!name:-}" ]]; then
+                echo "| ${name} | ✅ set |"
+              else
+                echo "| ${name} | ❌ missing |"
+                missing+=("$name")
+              fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
+          if [[ -z "${SMTP_USER:-}" || -z "${SMTP_PASS:-}" || -z "${DAILY_REPORT_EMAILS:-}${FAILURE_ALERT_EMAILS:-}" ]]; then
+            echo "status=missing_secrets" >> "$GITHUB_OUTPUT"
+            echo "::error title=Emails not sent::Missing secrets: ${missing[*]}. Add them in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          if (( ${#missing[@]} )); then
+            echo "::warning title=Some emails are not sent::Missing secret: ${missing[*]}"
+          fi
+
       - name: "📥 Checkout repository"
-        if: steps.decision.outputs.send == 'true'
         uses: actions/checkout@v7
 
       - name: "⬢ Setup Node.js ${{ env.NODE_VERSION }}"
-        if: steps.decision.outputs.send == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: "📦 Install dependencies"
-        if: steps.decision.outputs.send == 'true'
         run: npm ci
 
       - name: "⬇️ Download shard test artifacts"
-        if: steps.decision.outputs.send == 'true'
         uses: actions/download-artifact@v8
         with:
           pattern: playwright-results-shard-*
           merge-multiple: false
           path: shard-results
 
-      - name: "📂 Prepare email report inputs"
-        if: steps.decision.outputs.send == 'true'
+      - name: "📂 Collect reports and logs"
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p diagnostics test-results blob-report
-          for artifact in shard-results/playwright-results-shard-*; do
-            [[ -d "$artifact" ]] || continue
-            find "$artifact" -type f -path '*/diagnostics/shard-*.json' -exec cp {} diagnostics/ \;
-            find "$artifact" -type f -path '*/blob-report/*.zip' -exec cp {} blob-report/ \;
-            while IFS= read -r video; do
-              relative=${video#"$artifact"/}
-              safe_name=${relative//\//-}
-              cp "$video" "test-results/${safe_name}"
-            done < <(find "$artifact" -type f -name '*.webm')
-          done
-
-      - name: "🔎 Check for Playwright blob reports"
-        id: report_check
-        if: steps.decision.outputs.send == 'true'
-        shell: bash
-        run: |
-          mkdir -p blob-report
-          if find blob-report -type f -name "*.zip" -print -quit 2>/dev/null | grep -q .; then
-            echo "has_reports=true" >> "$GITHUB_OUTPUT"
-            echo "✅ Playwright blob reports are available."
-          else
-            echo "has_reports=false" >> "$GITHUB_OUTPUT"
-            echo "ℹ️ No Playwright blob reports are available."
+          mkdir -p diagnostics blob-report
+          find shard-results -type f -path '*/diagnostics/shard-*.json' -exec cp {} diagnostics/ \;
+          find shard-results -type f -path '*/blob-report/*.zip' -exec cp {} blob-report/ \;
+          if ! compgen -G "blob-report/*.zip" > /dev/null; then
+            echo "::error title=Emails not sent::The test shards produced no reports."
+            exit 1
           fi
 
-      - name: "📨 Send DAILY_REPORT_EMAILS + FAILURE_ALERT_EMAILS"
+      - name: "📨 Send the emails"
         id: send_email
-        if: steps.decision.outputs.send == 'true' && steps.report_check.outputs.has_reports == 'true'
         env:
           CI: "true"
-          DAILY_REPORT_EMAILS: ${{ secrets.DAILY_REPORT_EMAILS }}
-          FAILURE_ALERT_EMAILS: ${{ secrets.FAILURE_ALERT_EMAILS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_SECURE: ${{ secrets.SMTP_SECURE }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          SMTP_FROM: ${{ secrets.SMTP_FROM }}
         shell: bash
         run: |
-          set +e
+          set +e -uo pipefail # keep going after an error, to report it below
+          log="$RUNNER_TEMP/email-reporter.log"
 
-          # Strip trailing newlines/spaces that GitHub Secrets UI sometimes injects.
-          # Prevents nodemailer DNS EBADNAME (hostname ending with \n).
-          export SMTP_HOST="$(echo -n "${SMTP_HOST:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-          export SMTP_PORT="$(echo -n "${SMTP_PORT:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-          export SMTP_USER="$(echo -n "${SMTP_USER:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-          export SMTP_PASS="$(echo -n "${SMTP_PASS:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-          export SMTP_FROM="$(echo -n "${SMTP_FROM:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-          export SMTP_SECURE="$(echo -n "${SMTP_SECURE:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-          export DAILY_REPORT_EMAILS="$(echo -n "${DAILY_REPORT_EMAILS:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-          export FAILURE_ALERT_EMAILS="$(echo -n "${FAILURE_ALERT_EMAILS:-}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-
-          # Capture reporter stdout so the job summary is clean and actionable.
-          set +e
-          npm run report:email 2>&1 | tee /tmp/email-reporter.log
-          EMAIL_EXIT=${PIPESTATUS[0]}
-          set -e
-
-          DAILY_SENT=$(grep -c "Daily summary sent" /tmp/email-reporter.log 2>/dev/null || echo 0)
-          DETAIL_SENT=$(grep -c "TC alert sent" /tmp/email-reporter.log 2>/dev/null || echo 0)
-          MAIL_ACCEPTED=$(grep -c "Mail accepted:" /tmp/email-reporter.log 2>/dev/null || echo 0)
-          LOGO_LINE=$(grep "Logo attached from" /tmp/email-reporter.log 2>/dev/null | head -1 || true)
-          FAIL_LINES=$(grep -E "Failed daily|Failed TC alert|Email reporter finished with" /tmp/email-reporter.log 2>/dev/null || true)
-
-          # Normalize counts (grep -c can print "0\n" with || echo)
-          DAILY_SENT=$(echo "$DAILY_SENT" | head -1 | tr -dc '0-9')
-          DETAIL_SENT=$(echo "$DETAIL_SENT" | head -1 | tr -dc '0-9')
-          MAIL_ACCEPTED=$(echo "$MAIL_ACCEPTED" | head -1 | tr -dc '0-9')
-          DAILY_SENT=${DAILY_SENT:-0}
-          DETAIL_SENT=${DETAIL_SENT:-0}
-          MAIL_ACCEPTED=${MAIL_ACCEPTED:-0}
-
-          if [[ "$DAILY_SENT" -gt 0 ]]; then
-            DAILY_LABEL="✅ sent (director summary)"
+          # Secrets pasted in the browser often end with a line break or spaces.
+          for name in SMTP_HOST SMTP_PORT SMTP_SECURE SMTP_USER SMTP_FROM DAILY_REPORT_EMAILS FAILURE_ALERT_EMAILS; do
+            export "$name=$(printf '%s' "${!name:-}" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          done
+          # Google shows an App Password in 4 groups; the spaces are not part of it.
+          if [[ "$SMTP_HOST" == *gmail.com ]]; then
+            SMTP_PASS=$(printf '%s' "$SMTP_PASS" | tr -d '[:space:]')
           else
-            DAILY_LABEL="— not sent"
+            SMTP_PASS=$(printf '%s' "$SMTP_PASS" | tr -d '\r\n')
           fi
-          if [[ "$DETAIL_SENT" -gt 0 ]]; then
-            DETAIL_LABEL="✅ ${DETAIL_SENT} sent (one per failed / warning test case)"
+          export SMTP_PASS
+          echo "::add-mask::$SMTP_PASS"
+
+          npm run report:email 2>&1 | tee "$log"
+          reporter_exit=${PIPESTATUS[0]}
+
+          count() { grep -c -- "$1" "$log" || true; }
+          daily=$(count "Daily summary sent")
+          alerts=$(count "TC alert sent")
+          accepted=$(count "Mail accepted:")
+          failed=$(count "SMTP send failed")
+
+          if (( reporter_exit == 0 && failed == 0 && accepted > 0 )); then
+            status=sent
           else
-            DETAIL_LABEL="— none needed"
+            status=failed
           fi
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
 
-          if [[ "$EMAIL_EXIT" -eq 0 ]]; then
-            echo "status=sent" >> "$GITHUB_OUTPUT"
-            {
-              echo "## 📬 Email delivery"
-              echo
-              echo "| Item | Result |"
-              echo "| ---- | ------ |"
-              echo "| Exit code | \`${EMAIL_EXIT}\` |"
-              echo "| Daily summary | ${DAILY_LABEL} |"
-              echo "| Test case alerts | ${DETAIL_LABEL} |"
-              echo "| SMTP accepted | ${MAIL_ACCEPTED} message(s) |"
-              if [[ -n "$LOGO_LINE" ]]; then
-                echo "| Logo | ${LOGO_LINE} |"
-              fi
-              echo
-              if [[ -n "$FAIL_LINES" ]]; then
-                echo "### Notes"
-                echo '```'
-                echo "$FAIL_LINES"
-                echo '```'
-              else
-                echo "✅ Email reporter completed successfully."
-              fi
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "status=failed" >> "$GITHUB_OUTPUT"
-            {
-              echo "## 📬 Email delivery"
-              echo
-              echo "❌ \`npm run report:email\` failed with exit code **${EMAIL_EXIT}**."
-              echo
-              echo "### Reporter output (tail)"
-              echo '```'
-              tail -n 40 /tmp/email-reporter.log 2>/dev/null || true
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          exit 0
-
-      - name: "⏭️ No Playwright reports to email"
-        id: no_reports
-        if: steps.decision.outputs.send == 'true' && steps.report_check.outputs.has_reports == 'false'
-        shell: bash
-        run: |
-          echo "status=skipped_no_reports" >> "$GITHUB_OUTPUT"
           {
-            echo "## 📬 Email delivery"
+            echo "## 📬 Emails"
             echo
-            echo "⏭️ Email report skipped because no Playwright blob reports were produced."
+            echo "| Email | Result |"
+            echo "|---|---|"
+            echo "| Daily summary | $( (( daily )) && echo '✅ sent' || echo '— not sent' ) |"
+            echo "| Failed / warning test cases | ${alerts} sent |"
+            echo "| Not delivered | ${failed} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "⏭️ Email sending disabled"
-        id: disabled
-        if: steps.decision.outputs.send != 'true'
-        shell: bash
-        run: |
-          echo "status=disabled" >> "$GITHUB_OUTPUT"
-          {
-            echo "## 📬 Email delivery"
-            echo
-            echo "⏭️ Email report sending was disabled by manual workflow input."
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$status" == failed ]]; then
+            if grep -q "EAUTH" "$log"; then
+              echo "::error title=Email login refused::Check SMTP_USER and SMTP_PASS. Gmail needs an App Password, not the normal password."
+            else
+              echo "::error title=Emails not sent::See the log of this step."
+            fi
+            exit 1
+          fi
 
   finish:
     name: "✅ Test Suite Finished"
     if: ${{ always() }}
-    needs: [test, dashboard, email-report]
+    needs: [prepare, test, dashboard, email-report]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
 
     steps:
       - name: "✅ Complete"
         env:
           TEST_RESULT: ${{ needs.test.result }}
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
-          EMAIL_STATUS: ${{ needs.email-report.outputs.email_status || 'skipped' }}
+          EMAIL_STATUS: ${{ needs.email-report.outputs.email_status || 'not requested' }}
         shell: bash
         run: |
           {
@@ -682,13 +609,13 @@ jobs:
             echo "| Email report | **${EMAIL_STATUS}** |"
             echo
             if [[ "$TEST_RESULT" == "skipped" ]]; then
-              echo "⚠️ The Playwright suite was not started because the prepare stage did not complete successfully."
+              echo "⚠️ The tests were not started. Open the job **📦 Find the tests** to see why."
             elif [[ "$TEST_RESULT" == "failure" ]]; then
-              echo "❌ The Playwright suite completed with one or more shard failures."
+              echo "❌ One or more tests failed. Download the **playwright-report** artifact for details."
             elif [[ "$EMAIL_STATUS" == "failed" ]]; then
-              echo "⚠️ Playwright completed, but the email reporting command failed."
-            elif [[ "$EMAIL_STATUS" == "skipped_no_reports" ]]; then
-              echo "ℹ️ No Playwright blob reports were available for email delivery."
+              echo "⚠️ The tests passed, but the emails could not be sent. Open the job **📨 Send emails**."
+            elif [[ "$EMAIL_STATUS" == "missing_secrets" ]]; then
+              echo "⚠️ The tests passed, but no email was sent: the email secrets are missing."
             else
               echo "✅ Workflow stages completed."
             fi
