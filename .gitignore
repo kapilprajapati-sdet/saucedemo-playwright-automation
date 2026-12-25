@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Playwright output
+playwright-report/
+test-results/
+blob-report/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Generated diagnostics
+diagnostics/
+shard-*.log
+shard-*-exit-code.txt
+shard-metrics.json
+run-matrix.json

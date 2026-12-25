@@ -1,0 +1,31 @@
+{
+  "name": "saucedemo-playwright",
+  "version": "1.0.0",
+  "description": "Playwright POM automation for https://www.saucedemo.com (Swag Labs)",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "cross-env HEADLESS=false playwright test",
+    "test:fast": "cross-env HEADLESS=true VALIDATION_POPUPS=false VISUAL_STEP_DELAY_MS=0 playwright test",
+    "test:smoke": "cross-env HEADLESS=false playwright test --grep @smoke",
+    "test:p0": "cross-env HEADLESS=false playwright test --grep @p0",
+    "test:p1": "cross-env HEADLESS=false playwright test --grep @p1",
+    "test:login": "cross-env HEADLESS=false playwright test --grep @login",
+    "test:cart": "cross-env HEADLESS=false playwright test --grep @cart",
+    "test:checkout": "cross-env HEADLESS=false playwright test --grep @checkout",
+    "test:users": "cross-env HEADLESS=false playwright test --grep @users",
+    "test:defects": "cross-env HEADLESS=false playwright test --grep @known-defect",
+    "test:list": "playwright test --list",
+    "test:report": "playwright show-report",
+    "install:browsers": "playwright install chromium",
+    "report:email": "playwright merge-reports --reporter=./reporter/email-reporter.cjs blob-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "cross-env": "^7.0.3",
+    "dotenv": "^16.4.5"
+  },
+  "dependencies": {
+    "nodemailer": "^6.10.1"
+  }
+}
