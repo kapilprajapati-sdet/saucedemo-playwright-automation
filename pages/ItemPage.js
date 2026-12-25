@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import { HeaderPage } from "./HeaderPage.js";
-import { ProductLocators } from "../locators/ProductLocators.js";
+import { PRODUCT_SELECTORS, ProductLocators } from "../locators/ProductLocators.js";
 import { PATHS, money } from "../fixtures/testData.js";
 
 /** Product details (/inventory-item.html?id=N). */
@@ -8,6 +8,12 @@ export class ItemPage extends HeaderPage {
   constructor(page) {
     super(page);
     this.locators = new ProductLocators(page);
+    // The URL changes just before the details page is shown. Looking only inside the
+    // details page keeps these checks from seeing the product list that is still there.
+    const details = page.locator(".inventory_details_container");
+    for (const name of ["itemName", "itemDesc", "itemPrice"]) {
+      this.locators[name] = details.locator(PRODUCT_SELECTORS[name]);
+    }
   }
 
   async open(id) {
