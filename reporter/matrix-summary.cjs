@@ -55,7 +55,7 @@ const output = [
   "",
   `| Shard | Status | Browser | Workers | ${columns.map(([, label]) => label).join(" | ")} |`,
   `|---|---|---|---:|${columns.map(() => "---:").join("|")} |`,
-  ...rows.map((row) => `| ${String(row.shard).padStart(2, "0")}/${String(totalShards).padStart(2, "0")} | ${row.status} | ${row.browser || "UNKNOWN"} | ${row.workers ?? "UNKNOWN"} | ${columns.map(([key]) => display(row, key)).join(" | ")} |`),
+  ...rows.map((row) => `| ${String(row.shard).padStart(2, "0")}/${String(totalShards).padStart(2, "0")} | ${row.status === "PASS" ? "✅" : row.status?.startsWith("PASS") ? "⚠️" : "❌"} ${row.status} | ${row.browser || "UNKNOWN"} | ${row.workers ?? "UNKNOWN"} | ${columns.map(([key]) => display(row, key)).join(" | ")} |`),
   "",
 ];
 
