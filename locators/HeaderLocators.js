@@ -9,6 +9,7 @@ export const HEADER_SELECTORS = {
   // The closed menu stays in the DOM (moved off screen), so its state is read from
   // aria-hidden: toBeVisible() is true even while the menu is closed.
   menuPanel: ".bm-menu-wrap",
+  menuReady: ".bm-menu-wrap[hidden]", // set about 500 ms after the page opened or the menu closed
   openMenuBtn: "#react-burger-menu-btn",
   closeMenuBtn: "#react-burger-cross-btn",
   allItemsLink: '[data-test="inventory-sidebar-link"]',
