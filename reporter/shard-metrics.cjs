@@ -160,7 +160,7 @@ const metrics = {
 fs.writeFileSync("shard-metrics.json", JSON.stringify(metrics, null, 2));
 const value = (item) => item === null ? "UNKNOWN" : String(item);
 const summary = [
-  `# ${status === "PASS" ? "PASS" : "❌ " + status} · Shard ${String(shard).padStart(2, "0")}/${String(metrics.totalShards).padStart(2, "0")}`,
+  `# ${status === "PASS" ? "✅" : status.startsWith("PASS") ? "⚠️" : "❌"} ${status} · Shard ${String(shard).padStart(2, "0")}/${String(metrics.totalShards).padStart(2, "0")}`,
   "",
   `**Browser:** ${metrics.browser} · **Workers:** ${metrics.workers}`,
   "",
