@@ -43,10 +43,6 @@ on:
         description: "Detailed Playwright logs"
         type: boolean
         default: false
-      delete_old_runs:
-        description: "⚠️ Delete ALL earlier completed runs of this workflow"
-        type: boolean
-        default: false
 
   # Automatic runs: remove the "# " in front of the lines you want.
   # schedule:
@@ -76,7 +72,7 @@ jobs:
 
   cleanup-previous:
     name: "🧹 Delete old completed workflow runs"
-    if: ${{ inputs.delete_old_runs }}
+    # Runs first, every time. Only the current run (and its reports) is kept.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -186,7 +182,7 @@ jobs:
 
   prepare:
     name: "📦 Find the tests"
-    # Also runs when the optional clean-up job is skipped
+    # Waits for the clean-up, and also runs if the clean-up had a problem
     if: ${{ !cancelled() }}
     needs: [cleanup-previous]
     runs-on: ubuntu-24.04
