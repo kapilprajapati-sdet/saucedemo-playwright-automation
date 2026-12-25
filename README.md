@@ -186,7 +186,8 @@ saucedemo/
 │   └── globalSetup.js          # clears old diagnostics before a local run
 ├── utils/helper.js             # logging, step bar, popups, warnings, monitoring
 ├── reporter/
-│   ├── email-reporter.cjs      # daily email and test case emails
+│   ├── email-reporter.cjs      # sends the daily summary and the Detailed Report
+│   ├── failure-report.cjs      # builds the Detailed Report
 │   ├── shard-metrics.cjs       # result of one CI shard
 │   ├── matrix-summary.cjs      # result of all shards
 │   └── diag-errors-summary.cjs # browser errors and warnings
@@ -854,11 +855,11 @@ flowchart LR
   classDef warn fill:#fef08a,stroke:#ca8a04,color:#713f12
 ```
 
-| Result | Screenshot | Video | Trace | Email to testers |
+| Result | Logs | Screenshot | Video | Trace |
 | --- | :-: | :-: | :-: | :-: |
 | FAILED | ✅ | ✅ | ✅ | ✅ |
-| PASSED WITH WARNING | ✅ | ✅ | | ✅ |
-| PASSED · SKIPPED | | | | |
+| PASSED WITH WARNING | ✅ | ✅ | ✅ | |
+| PASSED | ✅ | | | |
 
 | Output | Where |
 | --- | --- |
@@ -871,7 +872,25 @@ flowchart LR
 | Email | For | Content | Setting |
 | --- | --- | --- | --- |
 | **Daily summary** | Director | Totals only | `DAILY_REPORT_EMAILS` |
-| **Test case alert** | Testers | One email per failed or warning test: reason, step log, its own screenshots and video | `FAILURE_ALERT_EMAILS` |
+| **Detailed Report** | Testers | One report with every test: status and logs. Failed and warning tests also with the message, screenshots and videos | `FAILURE_ALERT_EMAILS` |
+
+Both emails are sent after **every** run.
+
+```mermaid
+flowchart LR
+  A[All tests finished]:::act --> B[email-reporter.cjs]:::act
+  B --> D[Daily summary<br/>totals only]:::ok
+  B --> F[failure-report.cjs<br/>builds the full report]:::act
+  F --> G{Files fit in<br/>one email?}
+  G -->|Yes| H[1 Detailed Report]:::ok
+  G -->|No| I[Detailed Report<br/>+ emails with the other files]:::warn
+  classDef act fill:#bfdbfe,stroke:#2563eb,color:#1e3a8a
+  classDef ok fill:#bbf7d0,stroke:#16a34a,color:#14532d
+  classDef bad fill:#fecaca,stroke:#dc2626,color:#7f1d1d
+  classDef warn fill:#fef08a,stroke:#ca8a04,color:#713f12
+```
+
+**Attached to the Detailed Report:** `full-test-report.html` (all tests with complete logs and a filter by status), the full log of each shard, and the screenshots and videos. Gmail shortens long emails; the attached report is always complete.
 
 > [!TIP]
 > Set `ENABLE_EMAIL_REPORTER=true` and `EMAIL_DRY_RUN=true` to try the emails safely. They are saved in `test-results/email-preview/` and nothing is sent.
@@ -905,6 +924,7 @@ Copy `.env.example` to `.env` and change what you need.
 | `SMTP_HOST` `SMTP_PORT` `SMTP_SECURE` | port `587`, secure `false` | Email server |
 | `SMTP_USER` `SMTP_PASS` `SMTP_FROM` | | Email login and sender |
 | `DAILY_REPORT_EMAILS` `FAILURE_ALERT_EMAILS` | | Recipients, separated by commas |
+| `EMAIL_MAX_ATTACHMENT_MB` `EMAIL_MAX_PARTS` | `17` · `6` | Size of the files per email, and how many emails at most |
 | `PROJECT_NAME` `PROJECT_SUBTITLE` | Swag Labs (SauceDemo) | Text in the email header |
 | `REPORT_TIMEZONE` | `Asia/Kolkata` | Time shown in the emails |
 
@@ -936,7 +956,7 @@ flowchart LR
   C --> S1[Shard 1]:::act & S2[Shard 2]:::act & S3[Shard 3]:::act & S4[Shard 4]:::act
   S1 & S2 & S3 & S4 --> M[Merge reports,<br/>build summary]:::act
   M --> E[Daily email]:::ok
-  M --> Q[Test case emails]:::ok
+  M --> Q[Detailed Report]:::ok
   classDef act fill:#bfdbfe,stroke:#2563eb,color:#1e3a8a
   classDef ok fill:#bbf7d0,stroke:#16a34a,color:#14532d
   classDef bad fill:#fecaca,stroke:#dc2626,color:#7f1d1d
@@ -950,7 +970,7 @@ flowchart LR
 | `suite` | All tests | Choose a group, for example `@smoke` or `@cart` |
 | `test_grep` | empty | Or one test ID, for example `SD-TC-007-02` |
 | `send_report` | on | Send the emails |
-| `include_known_defects` | on | Off: leaves out the 7 known defects and their warning emails |
+| `include_known_defects` | on | Off: leaves out the 7 known defects |
 | `strict_known_defects` | off | Known defects fail the run |
 | `headless` | on | Run without a visible browser |
 | `debug_mode` | off | Detailed Playwright logs |
@@ -965,7 +985,7 @@ Repository → **Settings** → **Secrets and variables** → **Actions** → **
 | `SMTP_USER` | Gmail address that sends the emails | ✅ |
 | `SMTP_PASS` | Gmail App Password (16 letters) | ✅ |
 | `DAILY_REPORT_EMAILS` | Who gets the daily summary | ✅ |
-| `FAILURE_ALERT_EMAILS` | Who gets the failed / warning test cases | ✅ |
+| `FAILURE_ALERT_EMAILS` | Who gets the Detailed Report | ✅ |
 | `SMTP_HOST` `SMTP_PORT` `SMTP_SECURE` `SMTP_FROM` | Only if you do not use Gmail | |
 
 > [!NOTE]
