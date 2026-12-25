@@ -2,6 +2,7 @@ require("dotenv/config");
 const fs = require("fs");
 const path = require("path");
 const nodemailer = require("nodemailer");
+const { buildReportEmails, groupMessages } = require("./failure-report.cjs");
 
 function resolveLogoPath() {
   const candidates = [
@@ -92,16 +93,12 @@ function extractTerminalOutput(result) {
     if (cleaned) parts.push(cleaned);
   }
   if (result.stdout) {
-    const raw = Buffer.isBuffer(result.stdout)
-      ? result.stdout.toString("utf-8")
-      : String(result.stdout || "");
+    const raw = [].concat(result.stdout).map(String).join("");
     const cleaned = stripAnsi(raw);
     if (cleaned) parts.push(cleaned);
   }
   if (result.stderr) {
-    const raw = Buffer.isBuffer(result.stderr)
-      ? result.stderr.toString("utf-8")
-      : String(result.stderr || "");
+    const raw = [].concat(result.stderr).map(String).join("");
     const cleaned = stripAnsi(raw);
     if (cleaned) parts.push(cleaned);
   }
@@ -305,7 +302,6 @@ function filterTerminalLogsForTest(terminalOutput, testTitle) {
 // test-results/, so another TC's evidence can never be picked up.
 
 const MIN_VIDEO_BYTES = 50 * 1024; // smaller files are unfinished recordings
-const MAX_EMAIL_BYTES = 22 * 1024 * 1024;
 
 function parseTcTitle(title) {
   const match = String(title || "").match(/^(SD-TC-[\w.-]+)\s*\|\s*(.+)$/);
@@ -389,29 +385,6 @@ function collectTcEvidence(result, tcKey) {
     unavailable.push("Screenshots: none captured for this test case");
   }
   return { images, videos, unavailable };
-}
-
-// ============================================================
-// TEST ORDERING
-// ============================================================
-
-function sortTestsByDefinitionOrder(allTests) {
-  function extractSortKey(title) {
-    const match = title.match(/\[(?:P\d+)\]\s+([\d.]+):/);
-    if (!match) return [999];
-    return match[1].split(".").map((n) => parseInt(n, 10) || 0);
-  }
-
-  return [...allTests].sort((a, b) => {
-    const keyA = extractSortKey(a.test.title);
-    const keyB = extractSortKey(b.test.title);
-    for (let i = 0; i < Math.max(keyA.length, keyB.length); i++) {
-      const numA = keyA[i] || 0;
-      const numB = keyB[i] || 0;
-      if (numA !== numB) return numA - numB;
-    }
-    return 0;
-  });
 }
 
 // ============================================================
@@ -544,7 +517,7 @@ function formatInfosAsLogs(infos, testTitle = null) {
  */
 function buildStructuredTestLog({ title, status, retry, durationMs, rawLogs, errorDetails, warnings }) {
   const statusUpper = String(status || "unknown").toUpperCase();
-  const retryNote = retry > 0 ? ` (recovered on retry #${retry})` : "";
+  const retryNote = retry > 0 ? (status === "passed" ? ` (passed on retry #${retry})` : ` (after ${retry} retries)`) : "";
   const dur =
     typeof durationMs === "number" && durationMs > 0
       ? `${(durationMs / 1000).toFixed(1)}s`
@@ -902,322 +875,92 @@ function wrapBody(inner) {
 }
 
 // ============================================================
-// TEST ROW
+// FULL REPORT — input for failure-report.cjs
 // ============================================================
 
-function buildTestRow(item, addAttachment, index) {
-  const {
-    test,
-    logs,
-    logLineCount,
-    errorDetails,
-    allWarnings,
-    allSkippedSteps,
-    videos,
-    images,
-    hasWarning,
-    hasSkippedLogic,
-    isFailure,
-    isPassed,
-    isPassedFinal,
-    hadRetry,
-    duration,
-  } = item;
-
-  // Priority: FAILED → SKIPPED → PASSED WITH WARNING → PASSED
-  // Retry recovery stays PASSED* (director still counts as Passed).
-  let bgCard, borderColor, color, label;
-  if (isFailure) {
-    bgCard = BRAND.dangerBg;
-    borderColor = BRAND.dangerLine;
-    color = BRAND.danger;
-    label = "FAILED";
-  } else if (hasSkippedLogic || item.isTestSkipped) {
-    bgCard = BRAND.skipBg;
-    borderColor = BRAND.skipLine;
-    color = BRAND.skip;
-    label = "SKIPPED";
-  } else if ((isPassedFinal || isPassed) && hasWarning) {
-    bgCard = BRAND.warningBg;
-    borderColor = BRAND.warningLine;
-    color = BRAND.warning;
-    label = hadRetry ? "PASS* WARN" : "PASS + WARN";
-  } else if (isPassedFinal || isPassed) {
-    bgCard = BRAND.successBg;
-    borderColor = BRAND.successLine;
-    color = BRAND.success;
-    label = hadRetry ? "PASSED*" : "PASSED";
-  } else if (hasWarning) {
-    bgCard = BRAND.warningBg;
-    borderColor = BRAND.warningLine;
-    color = BRAND.warning;
-    label = "PASS + WARN";
-  } else {
-    bgCard = BRAND.successBg;
-    borderColor = BRAND.successLine;
-    color = BRAND.success;
-    label = "PASSED";
-  }
-
-  const rowBg = isFailure
-    ? "#FFFBFB"
-    : hasSkippedLogic || item.isTestSkipped
-      ? "#FBFAFF"
-      : hasWarning
-        ? "#FFFDF7"
-        : "#FFFFFF";
-
-  const attHtml = [];
-  const hasMedia =
-    (images && images.length > 0) || (videos && videos.length > 0);
-  // Clean passes with no media → "none". Fail / warn / retry with media → attach.
-  if ((isPassedFinal || isPassed) && !hasMedia && !isFailure) {
-    attHtml.push(
-      `<span style="color:${BRAND.faint}; font-size:10px;">— none —</span>`,
-    );
-  } else {
-    (images || []).forEach((img) => {
-      if (addAttachment(img)) {
-        const n =
-          img.name.length > 18 ? img.name.substring(0, 16) + ".." : img.name;
-        attHtml.push(
-          `<span style="display:inline-block; background:${BRAND.accentSoft}; color:${BRAND.accent}; padding:2px 6px; border-radius:4px; font-size:7px; margin:1px; font-family:monospace; border:1px solid #BFDBFE;">IMG ${escapeHtml(n)}</span>`,
-        );
+/** Every diagnostics record of this test (all attempts), without memory snapshots. */
+function readRawDiagnostics(title) {
+  if (!fs.existsSync(DIAG_DIR)) return [];
+  return fs
+    .readdirSync(DIAG_DIR)
+    .filter((name) => /^shard-\d+\.json$/.test(name))
+    .flatMap((name) => {
+      try {
+        const records = JSON.parse(fs.readFileSync(path.join(DIAG_DIR, name), "utf-8"));
+        return Array.isArray(records) ? records : [];
+      } catch {
+        return []; // already reported by readDiagnostics()
       }
-    });
-    (videos || []).forEach((vid) => {
-      if (addAttachment(vid)) {
-        const sz = (fs.statSync(vid.path).size / (1024 * 1024)).toFixed(1);
-        attHtml.push(
-          `<span style="display:inline-block; background:${BRAND.skipBg}; color:${BRAND.skip}; padding:2px 6px; border-radius:4px; font-size:7px; margin:1px; font-family:monospace; border:1px solid ${BRAND.skipLine};">VIDEO ${sz}MB</span>`,
-        );
-      } else {
-        attHtml.push(
-          `<span style="display:inline-block; background:${BRAND.dangerBg}; color:${BRAND.danger}; padding:2px 6px; border-radius:4px; font-size:7px; margin:1px; border:1px solid ${BRAND.dangerLine};">missing</span>`,
-        );
-      }
-    });
-    if (attHtml.length === 0)
-      attHtml.push(`<span style="color:${BRAND.faint}; font-size:10px;">—</span>`);
-  }
-
-  let detailHtml = "";
-
-  if (isFailure && errorDetails) {
-    detailHtml += `
-        <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:6px; border-collapse:collapse;">
-            <tr><td style="background:${BRAND.dangerBg}; border-left:3px solid ${BRAND.danger}; padding:8px 10px; border-radius:0 6px 6px 0; font-family:'Segoe UI',Arial,sans-serif;" class="r-detail-pad">
-                <div style="font-size:8px; font-weight:800; color:${BRAND.danger}; margin-bottom:3px; letter-spacing:1px; text-transform:uppercase;">Error</div>
-                <pre class="log-pre" style="margin:0; font-size:8px; white-space:pre; overflow:auto; word-break:break-all; color:${BRAND.bodyText}; max-height:130px; font-family:'Courier New',monospace; background:#fff; padding:6px 8px; border-radius:4px; border:1px solid ${BRAND.dangerLine}; line-height:1.4;">${escapeHtml(errorDetails)}</pre>
-            </td></tr>
-        </table>`;
-  }
-
-  if (hasWarning && allWarnings.length > 0) {
-    const items = allWarnings
-      .map(
-        (w) =>
-          `<div style="font-size:8px; color:${BRAND.warning}; padding:2px 0 2px 10px; border-left:2px solid ${BRAND.warningLine}; margin-top:3px; line-height:1.4; overflow-x:auto; word-break:break-all;">${escapeHtml(w)}</div>`,
-      )
-      .join("");
-    detailHtml += `
-        <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:6px; border-collapse:collapse;">
-            <tr><td style="background:${BRAND.warningBg}; border-left:3px solid ${BRAND.warning}; padding:8px 10px; border-radius:0 6px 6px 0; font-family:'Segoe UI',Arial,sans-serif;" class="r-detail-pad">
-                <div style="font-size:8px; font-weight:800; color:${BRAND.warning}; margin-bottom:2px; letter-spacing:1px; text-transform:uppercase;">Warnings (${allWarnings.length})</div>
-                ${items}
-            </td></tr>
-        </table>`;
-  }
-
-  if (hasSkippedLogic && allSkippedSteps.length > 0) {
-    const items = allSkippedSteps
-      .map(
-        (s) =>
-          `<div style="font-size:8px; color:${BRAND.skip}; padding:2px 0 2px 10px; border-left:2px solid ${BRAND.skipLine}; margin-top:3px; line-height:1.4; overflow-x:auto; word-break:break-all;">${escapeHtml(s.reason || s)}${s.flow ? ` <span style="color:${BRAND.skip}; font-size:7px; opacity:0.7;">[${s.flow}]</span>` : ""}</div>`,
-      )
-      .join("");
-    detailHtml += `
-        <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:6px; border-collapse:collapse;">
-            <tr><td style="background:${BRAND.skipBg}; border-left:3px solid ${BRAND.skip}; padding:8px 10px; border-radius:0 6px 6px 0; font-family:'Segoe UI',Arial,sans-serif;" class="r-detail-pad">
-                <div style="font-size:8px; font-weight:800; color:${BRAND.skip}; margin-bottom:2px; letter-spacing:1px; text-transform:uppercase;">Skipped Steps (${allSkippedSteps.length})</div>
-                ${items}
-            </td></tr>
-        </table>`;
-  }
-
-  let logsHtml = "";
-  if (logs && logLineCount > 0) {
-    logsHtml = `
-        <div class="log-container" style="margin-top:6px;">
-            <details style="border:1px solid ${BRAND.navySoft}; border-radius:6px; overflow:hidden;">
-                <summary style="cursor:pointer; font-size:8px; color:#93C5FD; font-family:'Segoe UI',Arial,sans-serif; letter-spacing:1px; padding:5px 8px; background:${BRAND.navy}; text-transform:uppercase; font-weight:600;">
-                    Logs (${logLineCount})
-                </summary>
-                <pre class="log-pre" style="background:${BRAND.navyDark}; color:#B7C4D6; padding:10px; max-height:220px; font-size:7px; font-family:'Courier New',monospace; margin:0; line-height:1.5; border-top:1px solid ${BRAND.navySoft};">${escapeHtml(logs)}</pre>
-            </details>
-        </div>`;
-  } else {
-    logsHtml = `<div style="margin-top:4px;"><span style="font-size:8px; color:${BRAND.faint}; font-style:italic;">No logs captured</span></div>`;
-  }
-
-  const fileName = test.location?.file
-    ? path.basename(test.location.file)
-    : "—";
-  const prioMatch = test.title.match(/\[(P\d+)\]/);
-  const prioColors = {
-    P0: { bg: BRAND.dangerBg, c: BRAND.danger, b: BRAND.dangerLine },
-    P1: { bg: BRAND.warningBg, c: BRAND.warning, b: BRAND.warningLine },
-  };
-  const pc = prioMatch
-    ? prioColors[prioMatch[1]] || { bg: BRAND.accentSoft, c: BRAND.accent, b: "#BFDBFE" }
-    : null;
-  const prioBadge = prioMatch
-    ? `<span style="display:inline-block; background:${pc.bg}; color:${pc.c}; padding:1px 5px; border-radius:3px; font-size:7px; font-weight:800; letter-spacing:0.5px; margin-left:3px; vertical-align:middle; border:1px solid ${pc.b};">${prioMatch[1]}</span>`
-    : "";
-
-  const cleanTitle = test.title.replace(/\[(P\d+)\]\s*/, "");
-
-  const mobileMetaHtml = `
-    <div class="resp-show" style="display:none; margin-bottom:4px;">
-        <span style="font-size:7px; color:${BRAND.muted}; font-family:'Courier New',monospace; background:${BRAND.neutralBg}; padding:2px 5px; border-radius:3px; border:1px solid ${BRAND.line};" class="r-file-chip">${escapeHtml(fileName)}</span>
-        <span style="font-size:7px; color:${BRAND.faint}; margin-left:4px;">${formatDuration(duration)}</span>
-    </div>`;
-
-  return `
-    <tr><td colspan="4" style="padding:3px 12px 1px 12px; background:transparent;"></td></tr>
-    <tr style="background:${rowBg};">
-        <td class="resp-hide" style="padding:10px 10px; vertical-align:top; border-bottom:1px solid ${BRAND.line}; width:95px; font-family:'Segoe UI',Arial,sans-serif;">
-            <div style="font-size:8px; color:${BRAND.muted}; font-family:'Courier New',monospace; background:${BRAND.neutralBg}; padding:3px 5px; border-radius:3px; border:1px solid ${BRAND.line}; word-break:break-all;">${escapeHtml(fileName)}</div>
-            <div style="color:${BRAND.faint}; margin-top:5px; font-size:8px; font-weight:600;">${formatDuration(duration)}</div>
-        </td>
-        <td style="padding:10px 12px; vertical-align:top; border-bottom:1px solid ${BRAND.line}; font-family:'Segoe UI',Arial,sans-serif;" class="resp-full r-td">
-            ${mobileMetaHtml}
-            <div style="font-size:11px; font-weight:700; color:${BRAND.ink}; line-height:1.4;" class="r-test-name">${escapeHtml(cleanTitle)}${prioBadge}</div>
-            ${detailHtml}
-            ${logsHtml}
-        </td>
-        <td style="padding:10px 6px; vertical-align:middle; text-align:center; border-bottom:1px solid ${BRAND.line}; width:80px;" class="resp-center r-td">
-            <div style="display:inline-block; padding:4px 8px; border-radius:14px; background:${bgCard}; color:${color}; font-weight:800; font-size:8px; letter-spacing:0.3px; font-family:'Segoe UI',Arial,sans-serif; border:1px solid ${borderColor};">
-                ${label}
-            </div>
-        </td>
-        <td class="resp-hide" style="padding:10px 10px; vertical-align:top; border-bottom:1px solid ${BRAND.line}; width:115px;">
-            ${attHtml.join("")}
-        </td>
-    </tr>`;
+    })
+    .filter((r) => r.testName?.endsWith(title) && !/browser-memory/i.test(`${r.source} ${r.message}`));
 }
 
-// ============================================================
-// TC ALERT EMAIL
-// ============================================================
-
-function buildEvidenceBlock(attached, unavailable) {
-  const rows = attached
-    .map(
-      (a) =>
-        `<tr><td style="padding:4px 0; font-family:'Courier New',monospace; font-size:11px; color:${BRAND.ink};">${escapeHtml(a.filename)}</td>` +
-        `<td align="right" style="padding:4px 0; font-family:'Segoe UI',Arial,sans-serif; font-size:11px; color:${BRAND.muted};">${(a.size / 1024 / 1024).toFixed(2)} MB</td></tr>`,
-    )
-    .join("");
-  const notes = unavailable
-    .map(
-      (n) =>
-        `<div style="font-family:'Segoe UI',Arial,sans-serif; font-size:11px; color:${BRAND.warning}; padding:2px 0;">⚠ ${escapeHtml(n)}</div>`,
-    )
-    .join("");
-  return `
-    <table width="100%" cellpadding="0" cellspacing="0"><tr><td style="padding:12px 24px;" class="resp-pad">
-        ${rows ? `<table width="100%" cellpadding="0" cellspacing="0">${rows}</table>` : `<div style="font-family:'Segoe UI',Arial,sans-serif; font-size:11px; color:${BRAND.muted};">No files attached.</div>`}
-        ${notes ? `<div style="margin-top:8px;">${notes}</div>` : ""}
-    </td></tr></table>`;
-}
-
-function buildTcAlertEmail(item, { time, logoCid }) {
-  const { test, result, tcInfo, alertStatus, errorDetails, allWarnings } = item;
-  const isFail = alertStatus === "FAIL";
-  const color = isFail ? BRAND.danger : BRAND.warning;
-  const bg = isFail ? BRAND.dangerBg : BRAND.warningBg;
-  const line = isFail ? BRAND.dangerLine : BRAND.warningLine;
-  const tcId = tcInfo.tcId || "—";
-  const fileRef = test.location
-    ? `${path.basename(test.location.file)}:${test.location.line}`
-    : "—";
-
-  // Attachments of THIS test case only, within the email size limit.
-  const attachments = [];
-  const unavailable = [...(item.unavailable || [])];
-  let total = 0;
-  for (const ev of [...item.images, ...item.videos]) {
-    if (total + ev.size > MAX_EMAIL_BYTES) {
-      unavailable.push(`${ev.name}: not attached — exceeds the ${MAX_EMAIL_BYTES / 1024 / 1024} MB email limit`);
-      continue;
-    }
-    total += ev.size;
-    attachments.push({ filename: ev.name, path: ev.path, contentType: ev.contentType, size: ev.size });
-  }
-
-  const reason = isFail
-    ? String(errorDetails || `Test ended with status: ${result.status}`).split("\n").slice(0, 12).join("\n")
-    : allWarnings.join("\n");
-  const reasonText = String(reason || "").replace(/^Error: (Error: )/, "$1");
-
-  const field = (label, value) => `
-        <tr>
-            <td style="padding:5px 0; width:110px; font-family:'Segoe UI',Arial,sans-serif; font-size:10px; color:${BRAND.muted}; text-transform:uppercase; letter-spacing:1px; vertical-align:top;">${label}</td>
-            <td style="padding:5px 0; font-family:'Segoe UI',Arial,sans-serif; font-size:12px; color:${BRAND.ink}; font-weight:600;">${value}</td>
-        </tr>`;
-
-  const summary = `
-    <table width="100%" cellpadding="0" cellspacing="0"><tr><td style="padding:16px 24px;" class="resp-pad">
-        <table width="100%" cellpadding="0" cellspacing="0" style="background:${bg}; border:1px solid ${line}; border-radius:10px;"><tr><td style="padding:14px 16px;">
-            <table width="100%" cellpadding="0" cellspacing="0">
-                ${field("TC ID", escapeHtml(tcId))}
-                ${field("TC Name", escapeHtml(tcInfo.tcName))}
-                ${field("Status", `<span style="color:${color}; font-weight:800;">${alertStatus}</span>${item.hadRetry ? ` (retry #${result.retry})` : ""}`)}
-                ${field("Spec", escapeHtml(fileRef))}
-                ${field("Duration", formatDuration(result.duration))}
-            </table>
-        </td></tr></table>
-    </td></tr></table>`;
-
-  const reasonBlock = `
-    <table width="100%" cellpadding="0" cellspacing="0"><tr><td style="padding:12px 24px;" class="resp-pad">
-        <pre class="log-pre" style="margin:0; font-size:11px; white-space:pre-wrap; word-break:break-word; color:${BRAND.bodyText}; font-family:'Courier New',monospace; background:${bg}; padding:10px 12px; border-radius:6px; border-left:3px solid ${color};">${escapeHtml(reasonText || "—")}</pre>
-    </td></tr></table>`;
-
-  // Artifacts column lists exactly the files attached to this email.
-  const attachedPaths = new Set(attachments.map((a) => a.path));
-  const logRow = buildTestRow(
-    {
-      ...item,
-      images: item.images.filter((e) => attachedPaths.has(e.path)),
-      videos: item.videos.filter((e) => attachedPaths.has(e.path)),
-    },
-    () => true,
-    0,
+function toReportItem(item, results, outputs) {
+  const { test, tcInfo } = item;
+  const attempts = results.map((result, index) => ({
+    number: index + 1,
+    result,
+    status: result.status,
+    duration: result.duration || 0,
+    errors: (result.errors?.length ? result.errors : [result.error].filter(Boolean)).map((e) => ({
+      message: stripAnsi(e.message || e.value || "Unknown error"),
+      stack: stripAnsi(e.stack || ""),
+      snippet: stripAnsi(e.snippet || ""),
+    })),
+    log: stripAnsi(outputs.get(result)?.join("") || extractTerminalOutput(result)),
+  }));
+  const diagnostics = readRawDiagnostics(test.title);
+  // "playwright-test" repeats the test's own error, which is already shown.
+  const diagErrors = groupMessages(
+    diagnostics.filter((d) => d.severity === "error" && d.source !== "playwright-test"),
   );
+  const state = item.isFailure
+    ? "FAIL"
+    : item.isTestSkipped || item.hasSkippedLogic
+      ? "SKIPPED"
+      : item.hadRetry
+        ? "FLAKY"
+        : item.hasWarning
+          ? "WARNING"
+          : diagErrors.length
+            ? "ERROR"
+            : "PASS";
 
-  const html = wrapBody(`
-        ${buildHeader(logoCid)}
-        ${buildSectionTitle(`${alertStatus === "FAIL" ? "Test Case Failed" : "Test Case Warning"} · ${escapeHtml(time.local)}`)}
-        ${summary}
-        ${buildSectionTitle(isFail ? "Error Reason" : "Warning Reason")}
-        ${reasonBlock}
-        ${buildSectionTitle(`Evidence (${attachments.length} attached)`)}
-        ${buildEvidenceBlock(attachments, unavailable)}
-        ${buildSectionTitle("Execution Log")}
-        <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 12px 8px 12px;">${logRow}</table>
-        ${buildFooter()}
-    `);
-
-  const subject =
-    `${isFail ? "❌" : "⚠️"}[${PROJECT_NAME} QA] ${alertStatus} — ${tcId !== "—" ? `${tcId} | ` : ""}${tcInfo.tcName}`;
+  const evidence = [];
+  const notes = [];
+  if (state !== "PASS" && !item.isTestSkipped) {
+    const key = safeFilePart(tcInfo.tcId || test.title).slice(0, 60);
+    // Failing attempts show the problem; warnings / errors of a passed test are in its last attempt.
+    const relevant = attempts.filter((a) => a.status !== "passed" || (a === attempts.at(-1) && (state !== "FLAKY" || item.hasWarning)));
+    const used = new Set();
+    for (const attempt of relevant) {
+      const prefix = attempts.length > 1 ? `${key}_attempt-${attempt.number}` : key;
+      const found = collectTcEvidence(attempt.result, prefix);
+      for (const [kind, files] of [["image", found.images], ["video", found.videos]]) {
+        for (const file of files) {
+          let name = file.name;
+          for (let n = 2; used.has(name); n++) name = file.name.replace(/(\.\w+)$/, `-${n}$1`);
+          used.add(name);
+          evidence.push({ ...file, name, kind });
+        }
+      }
+      notes.push(...found.unavailable.map((n) => (attempts.length > 1 ? `Attempt ${attempt.number}: ${n}` : n)));
+    }
+  }
 
   return {
-    subject,
-    html,
-    attachments: attachments.map(({ size, ...a }) => a),
-    evidence: { attachments, unavailable },
+    id: tcInfo.tcId || test.title,
+    title: test.title,
+    spec: test.location ? `${path.basename(test.location.file)}:${test.location.line}` : "—",
+    state,
+    duration: attempts.reduce((sum, a) => sum + a.duration, 0),
+    attempts,
+    warnings: groupMessages(item.allWarnings.map((message) => ({ message, source: "" }))),
+    diagErrors,
+    skippedSteps: item.allSkippedSteps.map((step) => `${step.reason || step}${step.flow ? ` [${step.flow}]` : ""}`),
+    diagnostics,
+    evidence,
+    notes,
   };
 }
 
@@ -1228,6 +971,7 @@ function buildTcAlertEmail(item, { time, logoCid }) {
 class EmailReporter {
   constructor() {
     this.testRuns = new Map();
+    this.outputs = new Map();
     this.stats = {
       passed: 0,                 // clean pass (incl. retry→pass, no real warnings)
       passed_with_warning: 0,    // Playwright passed + real product warnings
@@ -1245,7 +989,21 @@ class EmailReporter {
   }
 
   onTestEnd(test, result) {
-    this.testRuns.set(test.id, { test, result });
+    const run = this.testRuns.get(test.id) || { test, results: [] };
+    run.results.push(result); // every attempt: a retry must not hide the first error
+    run.result = result;
+    this.testRuns.set(test.id, run);
+  }
+
+  // stdout and stderr in the order they were printed
+  onStdOut(chunk, test, result) {
+    if (!result) return;
+    if (!this.outputs.has(result)) this.outputs.set(result, []);
+    this.outputs.get(result).push(String(chunk));
+  }
+
+  onStdErr(chunk, test, result) {
+    this.onStdOut(chunk, test, result);
   }
 
   async onEnd() {
@@ -1409,7 +1167,7 @@ class EmailReporter {
       // Final status priority: FAILED → SKIPPED → PASSED WITH WARNING → PASSED
       // Retry recovered (fail then pass) counts as PASSED for director; hadRetry for QA only.
       const isFailure =
-        result.status === "failed" || result.status === "timedOut";
+        ["failed", "timedOut", "interrupted"].includes(result.status);
       const isTestSkipped = result.status === "skipped";
       const isPassedFinal = result.status === "passed";
       const hadRetry = (result.retry || 0) > 0;
@@ -1475,37 +1233,17 @@ class EmailReporter {
         ? logs.split("\n").filter((l) => l.trim()).length
         : 0;
 
-      // Evidence policy: FAIL or WARNING → this test's own screenshots + video.
-      // PASSED / SKIPPED → no evidence, no alert email.
-      const alertStatus = isFailure ? "FAIL" : hasWarning && !isTestSkipped ? "WARNING" : null;
       const tcInfo = parseTcTitle(test.title);
-      let images = [];
-      let videos = [];
-      let unavailable = [];
-      if (alertStatus) {
-        ({ images, videos, unavailable } = collectTcEvidence(
-          result,
-          safeFilePart(tcInfo.tcId || test.title).slice(0, 60),
-        ));
-        console.log(
-          `[REPORTER] Evidence for ${test.title}: ${images.length} screenshot(s), ${videos.length} video(s)` +
-            (unavailable.length ? `; unavailable: ${unavailable.join(" | ")}` : ""),
-        );
-      }
 
       allTests.push({
         test,
         result,
-        alertStatus,
         tcInfo,
-        unavailable,
         logs,
         logLineCount: logLineCountFinal,
         errorDetails,
         allWarnings,
         allSkippedSteps,
-        videos,
-        images,
         hasWarning,
         hasSkippedLogic,
         isFailure,
@@ -1634,35 +1372,40 @@ class EmailReporter {
     }
 
     // ============================================================
-    // EMAIL 2: TC alert — one email per FAILED / WARNING test case
-    // Each email carries only that TC's own screenshots and video.
-    // Passed / skipped test cases never trigger an email.
+    // EMAIL 2: Full report — sent after EVERY run. All passed: results + logs.
+    // Failure / warning / error: also messages, screenshots and videos.
+    // Extra emails only when screenshots / videos do not fit into one.
     // ============================================================
     if (process.env.FAILURE_ALERT_EMAILS?.trim() || EMAIL_DRY_RUN) {
-      const alerts = sortTestsByDefinitionOrder(allTests).filter((item) => item.alertStatus);
-      if (!alerts.length) {
-        console.log("📧 No failed / warning test cases — no TC alert emails sent");
-      }
-      for (const item of alerts) {
-        const { subject, html, attachments } = buildTcAlertEmail(item, {
+      let emails = [];
+      try {
+        const items = allTests.map((item) =>
+          toReportItem(item, this.testRuns.get(item.test.id).results, this.outputs),
+        );
+        emails = buildReportEmails(items, {
+          project: PROJECT_NAME,
           time,
-          logoCid: LOGO_CID,
+          stats: this.stats,
+          ui: {
+            brand: BRAND,
+            wrapBody,
+            header: buildHeader(LOGO_CID),
+            stats: buildTimeBar(time, wallClock, totalDuration, totalTests, workers) + buildStatsBar(this.stats, totalTests),
+            sectionTitle: buildSectionTitle,
+            footer: buildFooter(),
+          },
         });
+      } catch (err) {
+        console.error("❌ Failed detailed report (could not be built):", err);
+        emailFailures.push({ type: "full-report", error: err.message || String(err) });
+      }
+      for (const { subject, html, attachments } of emails) {
         try {
-          await this._sendMail(
-            process.env.FAILURE_ALERT_EMAILS,
-            subject,
-            "",
-            html,
-            attachments,
-          );
-          console.log(
-            `📧 TC alert sent: ${item.test.title} — ${attachments.length} attachment(s): ` +
-              (attachments.map((a) => a.filename).join(", ") || "none"),
-          );
+          await this._sendMail(process.env.FAILURE_ALERT_EMAILS, subject, "", html, attachments);
+          console.log(`📧 Detailed report sent: ${subject} — ${attachments.length} file(s)`);
         } catch (err) {
-          console.error(`❌ Failed TC alert for ${item.test.title}:`, err);
-          emailFailures.push({ type: "tc-alert", test: item.test.title, error: err.message || String(err) });
+          console.error(`❌ Failed detailed report "${subject}":`, err);
+          emailFailures.push({ type: "full-report", error: err.message || String(err) });
         }
       }
     }
@@ -1744,8 +1487,8 @@ class EmailReporter {
         subject,
         attachments: attachments.map((a) => ({
           filename: a.filename,
-          source: a.path,
-          bytes: fs.statSync(a.path).size,
+          source: a.path || "generated",
+          bytes: a.path ? fs.statSync(a.path).size : a.content.length,
         })),
       });
       fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
